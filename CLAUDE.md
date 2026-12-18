@@ -38,6 +38,12 @@ cannot tell the two XeSS paths apart (both INT8 only).
   layout plus `custom_text=GPU XMX` and `exec=. ~/.local/share/xmx-monitor/row.sh`. Do not add
   `duration=0` or `present_mode=0`: in ordered layout those draw anyway. `status` warns when
   MangoHud's version differs from the replica's.
+- **Power cost (measured 2026-12-18, RAPL package power, 30 fps paced OpenCL load, 2×20 s each):**
+  ~49% GPU busy per frame: 15.5 W → 16.7 W (+1.2 W, GPU RC6 8.5% → 0%); ~13% busy: 7.5 W → 10.2 W
+  (+2.8 W, RC6 52% → 0%); full load: no measurable difference. Work per frame unchanged (no
+  frame-time effect). Paused (levels 0–3 / Desktop Mode): idle power with the collector running vs
+  stopped 2.03–2.10 W vs 2.03–2.12 W, i.e. no difference. Owner accepted this cost (only at level 4).
+  If it ever matters: sample in bursts (e.g. stream open 0.5 s every 2 s, expiry ~3 s).
 - Testing only: `XMX_MONITOR_MODE=always xmx-monitor collect -v` collects outside level 4.
 
 ## What install changes (all removed by uninstall)

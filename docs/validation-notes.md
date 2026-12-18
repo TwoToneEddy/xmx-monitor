@@ -240,3 +240,25 @@ Collector's 10 s per-type summaries (journal):
 | 10:58:37, `IGDEXT_FORCE_FALLBACK=0` | XeSS XMX kernels | 3.16e10 | INT8 only |
 
 No FP16/BF16 on either path (the two f32-accumulator `dpas2` kernels in the game's set did not register; likely not per frame). The data type cannot tell the paths apart; only the magnitude differs (~6x here), and that depends on resolution, frame rate and game, so it is not used. Which XeSS path a game runs must come from the shim (phase 2).
+
+## 2026-12-18 — overhead: power with the OA stream open (frame-capped load)
+
+Paced OpenCL ALU load at 30 fps (scratch script modelled on `tools/xmx-workload.py`), 20 s per run, RAPL package energy
+(`/sys/class/powercap/intel-rapl:0/energy_uj`), GPU RC6 from `gtidle/idle_residency_ms`. "ON" = a foreground
+collector with `XMX_MONITOR_MODE=always` (stream open throughout), "OFF" = no stream.
+
+| GPU busy per frame | OFF | ON | RC6 OFF → ON |
+| --- | --- | --- | --- |
+| 16.2 ms (49%) | 15.65 / 15.38 W | 16.86 / 16.56 W | 8.5% → 0% |
+| 4.4 ms (13%) | 7.46 / 7.48 W | 10.40 / 10.09 W | 52% → 0–1.4% |
+
+GPU work per frame is the same in both, so no frame-time effect; the cost is power (RC6 blocked between frames),
+which on a TDP-limited handheld could lower clocks slightly in power-limited light games. Full load: no difference
+(earlier measurement).
+
+Paused collector (no mangoapp / not level 4), idle, 30 s each: running 2.03 / 2.10 W, stopped 2.12 / 2.03 W: no
+difference. The service has no `XMX_MONITOR_MODE`; the journal shows `stream closed: overlay not at level 4` each time
+the slider left level 4. So the cost exists only while level 4 is shown. Owner accepted it; burst sampling noted in
+CLAUDE.md as the fix if it ever matters.
+
+Owner confirmed the row with the work rate works in game (Gaming Mode, level 4).
