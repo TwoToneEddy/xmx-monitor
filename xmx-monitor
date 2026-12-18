@@ -1,0 +1,934 @@
+#!/usr/bin/python3 -I
+"""xmx-monitor: show whether the Intel XMX units are working, as one row in the
+Gamescope (Steam Gaming Mode) level 4 performance overlay.
+
+Commands:
+  install     detect support, install for this user, integrate the overlay row
+  status      report device, metric, access, latest sample, collector, overlay
+  uninstall   remove what install added; keep everything else
+  collect     run the collector in the foreground (what the service runs)
+  row         print the overlay row text (what MangoHud runs)
+
+Measurement: GPU-wide sum of the PTL OA counters XVE_INST_EXECUTED_XMX_{BF16,FP16,
+INT2,INT4,INT8} (metric set VectorEngineProfile). Scope "GPU XMX": every process
+on the GPU, not one game and not XeSS specifically. See docs/ for semantics.
+"""
+import ctypes
+import ctypes.util
+import errno
+import glob
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+VERSION = "0.1.0"
+NAME = "xmx-monitor"
+
+# ------------------------------------------------------------------ paths
+HOME = os.path.expanduser("~")
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+XDG_DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+INSTALL_DIR = os.path.join(XDG_DATA, NAME)
+INSTALLED_SCRIPT = os.path.join(INSTALL_DIR, NAME)
+ROW_SCRIPT = os.path.join(INSTALL_DIR, "row.sh")
+MANIFEST = os.path.join(INSTALL_DIR, "manifest.json")
+PRESETS = os.path.join(XDG_CONFIG, "MangoHud", "presets.conf")
+RUN_DIR = f"/run/{NAME}"
+STATE_FILE = os.path.join(RUN_DIR, "state.json")
+ROW_FILE = os.path.join(RUN_DIR, "row")
+UNIT_NAME = f"{NAME}.service"
+UNIT_PATH = f"/etc/systemd/system/{UNIT_NAME}"
+
+BLOCK_BEGIN = f"# >>> {NAME} (managed; remove with '{NAME} uninstall')"
+BLOCK_END = f"# <<< {NAME}"
+
+# ------------------------------------------------------------------ timing
+INTERVAL_S = 0.5          # collector loop and sampling window
+EXPIRY_S = 2.0            # a published state is valid this long (CLOCK_BOOTTIME)
+RC6_IDLE_FRAC = 0.98      # gt0 asleep >= this fraction of a window => idle without OA
+CLOSE_AFTER_IDLE_S = 3.0  # close the OA stream after the GPU engines idle this long
+ENGINE_IDLE_PCT = 1.0     # "idle" for the close decision: rcs+ccs+bcs busy below this
+OPEN_BACKOFF_S = 5.0      # retry delay after a failed stream open
+
+# ------------------------------------------------------------------ device / metric
+SUPPORTED = {"8086:b082": "Panther Lake Arc B390"}
+XMX_SET_GUID = "765ea760-ca86-475a-a807-7c75f44b39c9"
+XMX_SET_NAME = "VectorEngineProfile"
+XMX_PEC = {"bf16": 11, "fp16": 12, "int2": 13, "int4": 14, "int8": 15}
+REPORT_SIZE = 576
+PEC_BASE = 32
+TS_OFFSET = 8             # u64 OA timestamp in each report
+OA_TS_HZ = 19.2e6         # OA timestamp frequency on this GPU
+RATE_WINDOW_S = 2.0       # the overlay's rate is averaged over about this long
+PERIOD_EXPONENT = 20      # 2^21 ticks of the 19.2 MHz OA timestamp = 109 ms per report
+OA_FMT_PEC64U64 = 5 | (1 << 8) | (1 << 16)
+DRM_IOCTL_XE_OBSERVATION = (1 << 30) | (32 << 16) | (ord("d") << 8) | (0x40 + 0x0B)
+OBS_OP_STREAM_OPEN, OBS_OP_ADD_CONFIG = 0, 1
+PROP_SAMPLE_OA, PROP_METRIC_SET, PROP_FORMAT, PROP_PERIOD = 2, 3, 4, 5
+ENGINE_CLASS = {"rcs": 0, "bcs": 1, "ccs": 4}
+
+# VectorEngineProfile register programming for PTL, from Mesa src/intel/perf/oa-ptl.xml
+# (main b5fa528), in Mesa's add-config order (NOA, OA, FLEX). addr:value, hex.
+XMX_SET_REGS = """
+13000:1801 13004:0 13008:1802 1300c:0 13010:622 13014:0 13018:623 1301c:0 13020:605 13024:0
+13028:60f 1302c:0 13030:603 13034:0 13038:60e 1303c:0 13040:60a 13044:0 13048:609 1304c:0
+13050:601 13054:0 13058:616 1305c:0 13060:615 13064:0 13068:619 1306c:0 13070:618 13074:0
+13078:617 1307c:0 13080:60b 13084:0 13088:624 1308c:0 13090:625 13094:0 13098:626 1309c:0
+130a0:604 130a4:0 130a8:614 130ac:0 130b0:608 130b4:0 130b8:607 130bc:0 130c0:602 130c4:0
+130c8:611 130cc:0 130d0:610 130d4:0 130d8:612 130dc:0 130e0:629 130e4:0 130e8:60c 130ec:0
+130f0:60d 130f4:0 130f8:613 130fc:0 13300:5a00 13304:0 13500:5a00 13504:0 13700:5a00 13704:0
+13308:4405 1330c:0 13508:4405 1350c:0 13708:4405 1370c:0 13310:6805 13314:0 13510:6805 13514:0
+13710:6805 13714:0 13318:6002 1331c:0 13518:6002 1351c:0 13718:6002 1371c:0 13320:6014 13324:0
+13520:6014 13524:0 13720:6014 13724:0 13328:6012 1332c:0 13528:6012 1352c:0 13728:6012 1372c:0
+13330:6000 13334:0 13530:6000 13534:0 13730:6000 13734:0 13338:6011 1333c:0 13538:6011 1353c:0
+13738:6011 1373c:0 13340:6001 13344:0 13540:6001 13544:0 13740:6001 13744:0 13348:600f 1334c:0
+13548:600f 1354c:0 13748:600f 1374c:0 13350:6015 13354:0 13550:6015 13554:0 13750:6015 13754:0
+13358:6013 1335c:0 13558:6013 1355c:0 13758:6013 1375c:0 13360:6010 13364:0 13560:6010 13564:0
+13760:6010 13764:0 13368:5009 1336c:0 13568:5009 1356c:0 13768:5009 1376c:0 13370:5008 13374:0
+13570:5008 13574:0 13770:5008 13774:0 13378:5013 1337c:0 13578:5013 1357c:0 13778:5013 1377c:0
+13380:5012 13384:0 13580:5012 13584:0 13780:5012 13784:0 13388:4600 1338c:0 13588:4600 1358c:0
+13788:4600 1378c:0 13390:4601 13394:0 13590:4601 13594:0 13790:4601 13794:0 13398:5e0a 1339c:0
+13598:5e0a 1359c:0 13798:5e0a 1379c:0 133a0:5e0b 133a4:0 135a0:5e0b 135a4:0 137a0:5e0b 137a4:0
+133a8:5c00 133ac:0 135a8:5c00 135ac:0 137a8:5c00 137ac:0 133b0:5e04 133b4:0 135b0:5e04 135b4:0
+137b0:5e04 137b4:0 e458:0 e558:0 e658:0 e758:0 e45c:0 e65c:0
+""".split()
+
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+SYS_perf_event_open = 298  # x86_64
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write_atomic(path, text, mode=0o644):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def errname(e):
+    return errno.errorcode.get(e, str(e))
+
+
+# ================================================================== device
+
+def find_gpu():
+    """Return the supported Intel xe GPU, or (None, reason)."""
+    seen = []
+    for card in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+        if "-" in os.path.basename(card):
+            continue
+        dev = os.path.join(card, "device")
+        vendor, device = read(f"{dev}/vendor", ""), read(f"{dev}/device", "")
+        if vendor != "0x8086":
+            continue
+        pci_id = f"{vendor[2:]}:{device[2:]}"
+        driver = os.path.basename(os.path.realpath(f"{dev}/driver"))
+        seen.append(f"{pci_id} ({driver})")
+        if driver != "xe" or pci_id not in SUPPORTED:
+            continue
+        render = sorted(os.path.basename(p) for p in glob.glob(f"{dev}/drm/renderD*"))
+        gt0 = glob.glob(f"{dev}/tile0/gt0/gtidle/idle_residency_ms")
+        return {
+            "card": os.path.basename(card),
+            "pci": os.path.basename(os.path.realpath(dev)),
+            "pci_id": pci_id,
+            "name": SUPPORTED[pci_id],
+            "driver": driver,
+            "render": render[0] if render else None,
+            "rc6_file": gt0[0] if gt0 else None,
+            "pmu": f"/sys/bus/event_source/devices/xe_{os.path.basename(os.path.realpath(dev)).replace(':', '_')}",
+        }, None
+    if not seen:
+        return None, "no Intel GPU found"
+    return None, (f"unsupported GPU/driver: {', '.join(seen)}; this build knows only "
+                  f"{', '.join(f'{k} {v} on xe' for k, v in SUPPORTED.items())}")
+
+
+def metric_id(gpu):
+    v = read(f"/sys/class/drm/{gpu['card']}/metrics/{XMX_SET_GUID}/id")
+    return int(v) if v else None
+
+
+def observation_ioctl(gpu, op, param_addr):
+    param = (ctypes.c_char * 32)()
+    struct.pack_into("QQQQ", param, 0, 0, 0, op, param_addr)
+    dfd = os.open(f"/dev/dri/{gpu['render']}", os.O_RDWR | os.O_CLOEXEC)
+    try:
+        ret = libc.ioctl(dfd, ctypes.c_ulong(DRM_IOCTL_XE_OBSERVATION), param)
+        if ret < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+        return ret
+    finally:
+        os.close(dfd)
+
+
+def register_metric_set(gpu):
+    """Register VectorEngineProfile with the kernel if nobody has. Returns its id."""
+    mid = metric_id(gpu)
+    if mid is not None:
+        return mid
+    pairs = [tuple(int(x, 16) for x in r.split(":")) for r in XMX_SET_REGS]
+    regs = (ctypes.c_uint32 * (2 * len(pairs)))(*[v for p in pairs for v in p])
+    cfg = (ctypes.c_char * 56)()
+    struct.pack_into("Q36sIQ", cfg, 0, 0, XMX_SET_GUID.encode(), len(pairs), ctypes.addressof(regs))
+    try:
+        return observation_ioctl(gpu, OBS_OP_ADD_CONFIG, ctypes.addressof(cfg))
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE:  # registered concurrently
+            return metric_id(gpu)
+        raise
+
+
+def oa_open(gpu, mid):
+    props = [(PROP_SAMPLE_OA, 1), (PROP_METRIC_SET, mid),
+             (PROP_FORMAT, OA_FMT_PEC64U64), (PROP_PERIOD, PERIOD_EXPONENT)]
+    arr = (ctypes.c_char * (48 * len(props)))()
+    base = ctypes.addressof(arr)
+    for i, (prop, val) in enumerate(props):
+        nxt = base + 48 * (i + 1) if i + 1 < len(props) else 0
+        struct.pack_into("QIIIIQQQ", arr, 48 * i, nxt, 0, 0, prop, 0, val, 0, 0)
+    fd = observation_ioctl(gpu, OBS_OP_STREAM_OPEN, base)
+    os.set_blocking(fd, False)
+    return fd
+
+
+def perf_open(pmu_type, config):
+    attr = bytearray(128)
+    struct.pack_into("IIQ", attr, 0, pmu_type, 128, config)
+    buf = (ctypes.c_char * 128).from_buffer(attr)
+    fd = libc.syscall(SYS_perf_event_open, buf, -1, 0, -1, 0)
+    if fd < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    return fd
+
+
+# ================================================================== overlay
+
+_mango_cache = {"pid": None, "result": (None, None, None), "next_scan": 0.0}
+
+
+def mangoapp_cached():
+    """mangoapp_config() for the collector loop: re-checks a known pid cheaply and
+    rescans /proc at most every 5 s while mangoapp is absent."""
+    c = _mango_cache
+    pid = c["pid"]
+    if pid and read(f"/proc/{pid}/comm") == "mangoapp":
+        return c["result"]
+    now = time.monotonic()
+    if pid is None and now < c["next_scan"]:
+        return c["result"]
+    c["result"] = mangoapp_config()
+    c["pid"] = c["result"][0]
+    c["next_scan"] = now + 5.0
+    return c["result"]
+
+
+def mangoapp_config():
+    """(pid, MANGOHUD_CONFIGFILE, MANGOHUD_PRESETSFILE) of the running mangoapp, if any."""
+    for comm in glob.glob("/proc/[0-9]*/comm"):
+        if read(comm) != "mangoapp":
+            continue
+        pid = comm.split("/")[2]
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                env = dict(x.split(b"=", 1) for x in f.read().split(b"\0") if b"=" in x)
+        except OSError:
+            return pid, None, None
+        cfg = env.get(b"MANGOHUD_CONFIGFILE")
+        pre = env.get(b"MANGOHUD_PRESETSFILE")
+        return pid, cfg.decode() if cfg else None, pre.decode() if pre else None
+    return None, None, None
+
+
+def current_preset(cfg_path):
+    preset = None
+    for line in (read(cfg_path, "") or "").splitlines():
+        line = line.strip()
+        if line.startswith("preset="):
+            try:
+                preset = int(line.split("=", 1)[1].split(",")[0])
+            except ValueError:
+                pass
+        elif line == "no_display":
+            preset = 0
+    return preset
+
+
+def always_mode():
+    """Testing only: XMX_MONITOR_MODE=always collects outside level 4 too (costs battery at idle)."""
+    return os.environ.get("XMX_MONITOR_MODE") == "always"
+
+
+# ================================================================== collector
+
+def fmt_rate(r):
+    """XMX execution slots per second, short: 31.6G/s, 850M/s, 12k/s."""
+    for div, unit in ((1e9, "G"), (1e6, "M"), (1e3, "k")):
+        if r >= div:
+            v = r / div
+            return f"{v:.1f}{unit}/s" if v < 100 else f"{v:.0f}{unit}/s"
+    return f"{r:.0f}/s"
+
+
+class Collector:
+    def __init__(self, verbose=False):
+        self.verbose = verbose
+        self.gpu = None
+        self.stream = None
+        self.pmu_fds = []
+        self.last_pec = None       # (timestamp, XMX counters) of the last report seen
+        self.prev_step_t = None
+        self.rate_hist = []
+        self.last_report_t = None
+        self.engine_idle_since = None
+        self.rc6_prev = None
+        self.open_retry_at = 0.0
+        self.offset_prev = None    # BOOTTIME - MONOTONIC, to detect suspend
+        self.started = boottime()
+        self.stats = {"opens": 0, "open_failures": 0, "read_errors": 0, "suspends": 0}
+        self.last_open_error = None
+        self.mid = None
+
+    # ---- stream lifecycle
+    def close_stream(self, why):
+        self.rate_hist = []
+        stream, pmu = self.stream, self.pmu_fds
+        self.stream, self.pmu_fds = None, []
+        for fd in ([stream] if stream is not None else []) + [f for pair in pmu for f in pair]:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if stream is not None:
+            self.log(f"stream closed: {why}")
+        self.last_pec = self.last_report_t = self.engine_idle_since = None
+
+    def open_stream(self):
+        self.mid = register_metric_set(self.gpu)
+        self.stream = oa_open(self.gpu, self.mid)
+        self.stats["opens"] += 1
+        ptype = int(read(f"{self.gpu['pmu']}/type"))
+        for cls in ENGINE_CLASS.values():
+            base = cls << 20
+            try:
+                self.pmu_fds.append((perf_open(ptype, base | 0x02), perf_open(ptype, base | 0x03)))
+            except OSError:
+                pass
+        self.pmu_prev = [(self._pread(a), self._pread(t)) for a, t in self.pmu_fds]
+        self.log(f"stream open (metric id {self.mid})")
+
+    @staticmethod
+    def _pread(fd):
+        return struct.unpack("Q", os.read(fd, 8))[0]
+
+    def engines_busy_pct(self):
+        now = [(self._pread(a), self._pread(t)) for a, t in self.pmu_fds]
+        busy = 0.0
+        for (a0, t0), (a1, t1) in zip(self.pmu_prev, now):
+            if t1 > t0:
+                busy = max(busy, 100.0 * (a1 - a0) / (t1 - t0))
+        self.pmu_prev = now
+        return busy if self.pmu_fds else None
+
+    def drain(self):
+        reports = []
+        while True:
+            try:
+                buf = os.read(self.stream, REPORT_SIZE * 64)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno == errno.EIO:  # lost report / overflow flagged; stream continues
+                    self.stats["read_errors"] += 1
+                    continue
+                raise
+            if not buf:
+                break
+            for off in range(0, len(buf) - REPORT_SIZE + 1, REPORT_SIZE):
+                # (timestamp, then the XMX counters in XMX_PEC order)
+                reports.append((struct.unpack_from("Q", buf, off + TS_OFFSET)[0],)
+                               + tuple(struct.unpack_from("Q", buf, off + PEC_BASE + 8 * n)[0]
+                                       for n in XMX_PEC.values()))
+        return reports
+
+    # ---- one step
+    def step(self):
+        now = boottime()
+        offset = now - time.monotonic()
+        if self.offset_prev is not None and offset - self.offset_prev > 0.5:
+            self.stats["suspends"] += 1
+            self.close_stream("system resumed from suspend")
+            self.rc6_prev = None
+        self.offset_prev = offset
+
+        if self.gpu is None or not os.path.exists(f"/dev/dri/{self.gpu['render']}"):
+            self.close_stream("device changed")
+            self.gpu, why = find_gpu()
+            if self.gpu is None:
+                return self.unavailable(why)
+
+        if not always_mode():
+            pid, cfg_path, _ = mangoapp_cached()
+            preset = current_preset(cfg_path) if cfg_path else None
+            if preset != 4:
+                self.close_stream("overlay not at level 4")
+                self.rc6_prev = None
+                where = "no mangoapp running" if pid is None else f"overlay preset {preset}"
+                return self.unavailable(f"paused: {where} (collects only while level 4 is shown)",
+                                        paused=True)
+
+        # GPU asleep? Cheap, needs no privilege, and costs nothing.
+        rc6 = int(read(self.gpu["rc6_file"], "0") or 0) if self.gpu["rc6_file"] else None
+        rc6_frac = None
+        if rc6 is not None and self.rc6_prev is not None:
+            dt_ms = (now - self.rc6_prev[1]) * 1000.0
+            if dt_ms > 0:
+                rc6_frac = (rc6 - self.rc6_prev[0]) / dt_ms
+        self.rc6_prev = (rc6, now)
+
+        if self.stream is None:
+            if rc6_frac is None:
+                return self.unavailable("initializing: no complete window yet")
+            if rc6_frac >= RC6_IDLE_FRAC:
+                return self.publish("idle", basis="rc6",
+                                    detail=f"GPU asleep (RC6) {rc6_frac * 100:.0f}% of the last {INTERVAL_S}s")
+            if now < self.open_retry_at:
+                return self.unavailable(self.last_open_error or "waiting to retry")
+            try:
+                self.open_stream()
+                self.last_open_error = None
+            except OSError as e:
+                self.stats["open_failures"] += 1
+                self.open_retry_at = now + OPEN_BACKOFF_S
+                self.close_stream("open failed")
+                reason = {errno.EACCES: "access denied: needs CAP_PERFMON or dev.xe.observation_paranoid=0",
+                          errno.EPERM: "access denied: needs CAP_PERFMON or dev.xe.observation_paranoid=0",
+                          errno.EBUSY: "collector busy: another OA stream is open on the GPU",
+                          }.get(e.errno, f"stream open failed: {errname(e.errno)} {e.strerror}")
+                self.last_open_error = reason
+                return self.unavailable(reason)
+            return self.unavailable("initializing: stream opened, waiting for first window")
+
+        # Stream open: measure.
+        try:
+            reports = self.drain()
+        except OSError as e:
+            self.close_stream(f"read failed: {errname(e.errno)}")
+            return self.unavailable(f"collection failure: read {errname(e.errno)}")
+        if reports:
+            self.last_report_t = now
+        elif self.last_report_t is not None and now - self.last_report_t > 1.0:
+            self.close_stream("no reports")
+            return self.unavailable("collection failure: no OA reports for >1 s")
+
+        prev = self.last_pec
+        if reports:
+            self.last_pec = reports[-1]
+        busy = self.engines_busy_pct()
+        if busy is not None:
+            if busy < ENGINE_IDLE_PCT:
+                self.engine_idle_since = self.engine_idle_since or now
+            else:
+                self.engine_idle_since = None
+
+        if prev is None or not reports:
+            return self.unavailable("initializing: baseline taken, waiting for next window")
+        last = reports[-1]
+        deltas = [b - a for a, b in zip(prev[1:], last[1:])]
+        if any(d < 0 for d in deltas):
+            self.rate_hist = []
+            return self.unavailable("counter reset: baseline re-taken")
+        # window length from the GPU's own report timestamps (the reports arrive every ~0.1 s,
+        # so wall time between steps would be off by up to that); wall time only as a fallback
+        span = (last[0] - prev[0]) / OA_TS_HZ
+        if not 0.0 < span < 10.0:
+            span = now - (self.prev_step_t or now) or INTERVAL_S
+        self.prev_step_t = now
+        slots = dict(zip(XMX_PEC, deltas))
+        total = sum(deltas)
+        state = "active" if total > 0 else "idle"
+        hist = self.rate_hist = self.rate_hist + [(span, total)]
+        while len(hist) > 1 and sum(d for d, _ in hist[1:]) >= RATE_WINDOW_S:
+            hist.pop(0)
+        rate = sum(t for _, t in hist) / max(sum(d for d, _ in hist), 1e-6)
+        self.publish(state, basis="oa", slots=slots, reports=len(reports), rate=rate,
+                     detail=f"{total} XMX slots in {len(reports)} reports"
+                            + (f"; engines {busy:.0f}% busy" if busy is not None else ""))
+        if (state == "idle" and self.engine_idle_since is not None
+                and now - self.engine_idle_since >= CLOSE_AFTER_IDLE_S):
+            self.close_stream("GPU engines idle")
+            self.rc6_prev = None
+
+    # ---- output
+    def unavailable(self, reason, paused=False):
+        # While a stream opens or closes there is no complete window. A previous
+        # valid reading that has not expired still stands (its expiry bounds it).
+        last = getattr(self, "last_state", None)
+        if (reason.startswith("initializing") and last and last["state"] != "unavailable"
+                and boottime() <= last["expires"]):
+            return last
+        return self.publish("unavailable", reason=reason, paused=paused)
+
+    def publish(self, state, reason=None, basis=None, detail=None, slots=None, reports=None, paused=False,
+                rate=None):
+        now = boottime()
+        st = {
+            "version": VERSION,
+            "state": state,
+            "reason": reason,
+            "basis": basis,
+            "detail": detail,
+            "xmx_slots": slots,
+            "xmx_slots_per_s": round(rate) if rate is not None else None,
+            "rate_window_s": RATE_WINDOW_S if rate is not None else None,
+            "reports": reports,
+            "boottime": round(now, 3),
+            "expires": round(now + (EXPIRY_S + 1.5 if paused else EXPIRY_S), 3),
+            "interval_s": INTERVAL_S,
+            "paused": paused,
+            "device": {k: self.gpu[k] for k in ("pci", "pci_id", "name", "render")} if self.gpu else None,
+            "metric": {"set": XMX_SET_NAME, "guid": XMX_SET_GUID, "id": self.mid,
+                       "counters": [f"XVE_INST_EXECUTED_XMX_{k.upper()}" for k in XMX_PEC],
+                       "scope": "GPU XMX (whole GPU, all processes)"},
+            "collector": {"pid": os.getpid(), "uptime_s": round(now - self.started, 1),
+                          "stream_open": self.stream is not None, **self.stats},
+        }
+        text = {"active": "active", "idle": "idle"}.get(state, "paused" if paused else "n/a")
+        if state == "active" and rate:
+            text = f"active {fmt_rate(rate)}"
+        if os.path.isdir(RUN_DIR):
+            write_atomic(STATE_FILE, json.dumps(st, indent=1) + "\n")
+            # row: expiry in centiseconds of /proc/uptime (CLOCK_BOOTTIME), then text
+            write_atomic(ROW_FILE, f"{int(st['expires'] * 100)} {text}\n")
+        if self.verbose:
+            print(f"{now:10.2f} {state:11} {basis or '':3} {detail or reason or ''}", flush=True)
+        prev = getattr(self, "last_state", None)
+        if prev is None or (prev["state"], prev.get("reason")) != (state, reason) and not (
+                state == prev["state"] == "unavailable" and (reason or "").startswith("initializing")):
+            self.log(f"state {state}" + (f" ({basis})" if basis else "") + (f": {reason}" if reason else "")
+                     + (f": {detail}" if detail and state == "active" else ""))
+        self.last_state = st
+        return st
+
+    def log(self, msg):
+        print(f"[{NAME}] {msg}", file=sys.stderr, flush=True)
+
+    def run(self):
+        self.gpu, why = find_gpu()
+        if self.gpu is None:
+            self.log(why)
+        while True:
+            t0 = time.monotonic()
+            try:
+                self.step()
+            except Exception as e:  # keep publishing; never leave a stale "active"
+                self.close_stream(f"error {e!r}")
+                self.unavailable(f"collection failure: {e!r}")
+            interval = 1.5 if getattr(self, "last_state", {}).get("paused") else INTERVAL_S
+            time.sleep(max(0.05, interval - (time.monotonic() - t0)))
+
+
+# ================================================================== row
+
+ROW_SH = f"""# {NAME} overlay row: sourced by MangoHud's persistent /bin/sh about every 0.5 s.
+# Builtins only, no exit. Prints "unavailable" if the collector's sample has expired.
+read _xmx_up _xmx_x </proc/uptime
+_xmx_up="${{_xmx_up%.*}}${{_xmx_up#*.}}"
+if read _xmx_exp _xmx_txt 2>/dev/null <{ROW_FILE} && [ "$_xmx_up" -le "$_xmx_exp" ] 2>/dev/null; then
+  echo "$_xmx_txt"
+else
+  echo "n/a"
+fi
+"""
+
+
+def row_text():
+    try:
+        exp, txt = read(ROW_FILE, "").split(" ", 1)
+    except ValueError:
+        return "n/a"
+    up = float(read("/proc/uptime").split()[0])
+    return txt if up * 100 <= int(exp) else "n/a"
+
+
+# ================================================================== presets.conf
+
+# MangoHud's built-in preset 4 uses the legacy layout, a fixed element list that
+# cannot show custom_text/exec. This reproduces built-in preset 4 of MangoHud
+# 0.8.4 (src/overlay_params.cpp presets() case 4, src/hud_elements.cpp
+# legacy_elements()) in the ordered layout, so one row can be appended:
+#  - "full" plus preset 4's non-element overrides give the same flags;
+#  - elements preset 4 disables are listed as =0; their functions draw nothing;
+#  - elements legacy layout would show are listed =1 in legacy order.
+# present_mode is left out: its element draws even when disabled.
+MANGOHUD_REPLICA_VERSION = "0.8.4"
+PRESET4_REPLICA = [
+    "full=1", "legacy_layout=0",
+    "throttling_status_graph=0", "gpu_load_change=0", "core_load_change=0", "cpu_load_change=0",
+    "fps_color_change=0", "frame_timing_detailed=1", "gpu_efficiency=0", "cpu_efficiency=0",
+    "throttling_status=0", "io_read=0", "io_write=0", "arch=0", "engine_version=0", "gamemode=0",
+    "vkbasalt=0", "frame_count=0", "show_fps_limit=0", "resolution=0", "media_player=0",
+    "version=0", "proc_vram=0", "procmem=0", "display_server=0", "exec_name=0",
+    "time=1", "gpu_stats=1", "cpu_stats=1", "core_load=1", "vram=1", "ram=1", "network=1",
+    "battery=1", "fan=1", "fsr=1", "hdr=1", "fps=1", "gpu_name=1", "vulkan_driver=1", "wine=1",
+    "frame_timing=1", "debug=1", "winesync=1", "refresh_rate=1",
+]
+REPLICA_NOTE = f"# level 4 = built-in MangoHud {MANGOHUD_REPLICA_VERSION} preset 4 (ordered layout) + GPU XMX row"
+
+
+def row_lines():
+    return ["custom_text=GPU XMX", f"exec=. {ROW_SCRIPT}"]
+
+
+def mangohud_version():
+    out = subprocess.run(["rpm", "-qf", "--qf", "%{VERSION}", "/usr/bin/mangoapp"],
+                         capture_output=True, text=True).stdout.strip()
+    return out or None
+
+
+def _section_bounds(lines, header):
+    sec = next((k for k, l in enumerate(lines) if l.strip() == header), None)
+    if sec is None:
+        return None, None
+    end = next((k for k in range(sec + 1, len(lines))
+                if lines[k].strip().startswith("[") and lines[k].strip().endswith("]")), len(lines))
+    return sec, end
+
+
+def presets_install(path):
+    """Add the row to [preset 4]. Returns (changed, owns_section, note)."""
+    lines = (read(path, "") or "").splitlines() if os.path.exists(path) else []
+    sec, end = _section_bounds(lines, "[preset 4]")
+    if BLOCK_BEGIN in lines:
+        i = lines.index(BLOCK_BEGIN)
+        j = lines.index(BLOCK_END, i)
+        owns = sec is not None and i == sec + 1
+        block = [BLOCK_BEGIN] + ([REPLICA_NOTE] + PRESET4_REPLICA if owns else []) + row_lines() + [BLOCK_END]
+        if lines[i:j + 1] == block:
+            return False, owns, "already integrated"
+        lines[i:j + 1] = block
+        note = "updated managed block"
+    elif sec is None:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if lines:
+            lines.append("")
+        lines += ["[preset 4]", BLOCK_BEGIN, REPLICA_NOTE] + PRESET4_REPLICA + row_lines() + [BLOCK_END]
+        owns, note = True, "added [preset 4] (built-in level 4 + row)"
+    else:
+        while end > sec + 1 and not lines[end - 1].strip():
+            end -= 1
+        lines[end:end] = [BLOCK_BEGIN] + row_lines() + [BLOCK_END]
+        owns = False
+        body = [l.strip() for l in lines[sec + 1:end]]
+        note = "appended row to your existing [preset 4]"
+        if "legacy_layout=0" not in body:
+            note += ("; WARNING: it uses MangoHud's legacy layout, which cannot show the row."
+                     " Add legacy_layout=0 and list its elements")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_atomic(path, "\n".join(lines) + "\n")
+    return True, owns, note
+
+
+def presets_uninstall(path, created_file):
+    if not os.path.exists(path):
+        return "presets file absent"
+    lines = read(path, "").splitlines()
+    if BLOCK_BEGIN not in lines:
+        return "no managed block found (nothing to remove)"
+    i = lines.index(BLOCK_BEGIN)
+    j = lines.index(BLOCK_END, i) if BLOCK_END in lines[i:] else i
+    del lines[i:j + 1]
+    # drop a [preset 4] header we left empty
+    if i > 0 and lines[i - 1].strip() == "[preset 4]":
+        rest = lines[i:]
+        nxt = next((l for l in rest if l.strip()), None)
+        if nxt is None or (nxt.strip().startswith("[") and nxt.strip().endswith("]")):
+            del lines[i - 1]
+            if i > 1 and not lines[i - 2].strip():
+                del lines[i - 2]  # the blank line install put before the section
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not any(l.strip() for l in lines) and created_file:
+        os.remove(path)
+        return "removed presets file (it only held our entries)"
+    write_atomic(path, "\n".join(lines) + "\n")
+    return "removed managed block; other entries kept"
+
+
+# ================================================================== install / uninstall
+
+def unit_text(user, script):
+    return f"""# Installed by {NAME} {VERSION}. Remove with '{NAME} uninstall'.
+[Unit]
+Description=XMX activity collector for the Gaming Mode overlay ({NAME})
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+User={user}
+ExecStart=/usr/bin/python3 -I {script} collect
+# Only privilege: CAP_PERFMON, needed to open the GPU-wide xe OA stream while
+# dev.xe.observation_paranoid=1. Nothing else runs with it.
+AmbientCapabilities=CAP_PERFMON
+CapabilityBoundingSet=CAP_PERFMON
+NoNewPrivileges=yes
+RuntimeDirectory={NAME}
+RuntimeDirectoryMode=0755
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateNetwork=yes
+Nice=10
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def sudo(*args, input=None):
+    return subprocess.run(["sudo", *args], input=input, text=True, capture_output=True)
+
+
+def load_manifest():
+    try:
+        with open(MANIFEST) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_manifest(m):
+    os.makedirs(INSTALL_DIR, exist_ok=True)
+    write_atomic(MANIFEST, json.dumps(m, indent=1) + "\n")
+
+
+def cmd_install(args):
+    gpu, why = find_gpu()
+    if gpu is None:
+        print(f"install: not supported: {why}")
+        return 1
+    print(f"device: {gpu['name']} {gpu['pci_id']} at {gpu['pci']} ({gpu['driver']}, {gpu['render']})")
+    m = load_manifest()
+    m.setdefault("version", VERSION)
+    m.setdefault("installed", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+
+    # 1. files (user-owned)
+    os.makedirs(INSTALL_DIR, exist_ok=True)
+    src = os.path.realpath(__file__)
+    if src != os.path.realpath(INSTALLED_SCRIPT):
+        tmp = INSTALLED_SCRIPT + ".new"
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, INSTALLED_SCRIPT)
+    write_atomic(ROW_SCRIPT, ROW_SH)
+    m["files"] = [INSTALLED_SCRIPT, ROW_SCRIPT]
+    save_manifest(m)
+    print(f"files: {INSTALL_DIR}")
+
+    # 2. collector service (needs sudo once)
+    want = unit_text(os.environ.get("USER") or os.getlogin(), INSTALLED_SCRIPT)
+    have = read(UNIT_PATH)
+    if have != want.strip():
+        r = sudo("tee", UNIT_PATH, input=want)
+        if r.returncode:
+            print(f"service: FAILED writing {UNIT_PATH}: {r.stderr.strip()}")
+            return 1
+        sudo("systemctl", "daemon-reload")
+        print(f"service: wrote {UNIT_PATH}")
+    r = sudo("systemctl", "enable", UNIT_NAME)
+    r2 = sudo("systemctl", "restart", UNIT_NAME)
+    if r.returncode or r2.returncode:
+        print(f"service: FAILED to enable/start: {(r.stderr + r2.stderr).strip()}")
+        return 1
+    m["unit"] = UNIT_PATH
+    save_manifest(m)
+    print(f"service: {UNIT_NAME} enabled and (re)started")
+
+    # 3. overlay
+    _, _, presets_env = mangoapp_config()
+    if presets_env:
+        print(f"overlay: WARNING mangoapp uses MANGOHUD_PRESETSFILE={presets_env}; integrating there")
+    target = presets_env or PRESETS
+    existed = os.path.exists(target)
+    if existed and "presets_backup" not in m:
+        b = os.path.join(INSTALL_DIR, "presets.conf.orig")
+        shutil.copyfile(target, b)
+        m["presets_backup"] = b
+    changed, owns, note = presets_install(target)
+    m["presets"] = target
+    if "presets_created_file" not in m:
+        m["presets_created_file"] = not existed
+    m["presets_owns_section"] = owns
+    m["mangohud_version"] = mangohud_version()
+    save_manifest(m)
+    if m["mangohud_version"] != MANGOHUD_REPLICA_VERSION and owns:
+        print(f"overlay: WARNING level 4 replica was made for MangoHud {MANGOHUD_REPLICA_VERSION}, "
+              f"installed is {m['mangohud_version']}; compare level 4 with and without the row")
+    print(f"overlay: {target}: {note}")
+    print("\nDone. The row appears at performance overlay level 4. Moving the slider (or a new")
+    print("Gaming Mode session) picks it up; no restart is needed for the collector.")
+    return 0
+
+
+def cmd_uninstall(args):
+    m = load_manifest()
+    problems = []
+    # service
+    if os.path.exists(UNIT_PATH) or m.get("unit"):
+        sudo("systemctl", "disable", "--now", UNIT_NAME)
+        if os.path.exists(UNIT_PATH):
+            unit = read(UNIT_PATH, "")
+            if f"Installed by {NAME}" not in unit:
+                problems.append(f"{UNIT_PATH} was not written by {NAME}; left in place")
+            else:
+                r = sudo("rm", "-f", UNIT_PATH)
+                if r.returncode:
+                    problems.append(f"could not remove {UNIT_PATH}: {r.stderr.strip()}")
+            sudo("systemctl", "daemon-reload")
+        print("service: removed")
+    else:
+        print("service: not installed")
+    # overlay
+    target = m.get("presets", PRESETS)
+    print(f"overlay: {presets_uninstall(target, m.get('presets_created_file', False))}")
+    # files
+    if os.path.isdir(INSTALL_DIR):
+        shutil.rmtree(INSTALL_DIR)
+        print(f"files: removed {INSTALL_DIR}")
+    else:
+        print("files: not present")
+    for p in problems:
+        print(f"CONFLICT: {p}")
+    return 1 if problems else 0
+
+
+# ================================================================== status
+
+def cmd_status(args):
+    ok = True
+
+    def line(label, good, text, fix=None):
+        nonlocal ok
+        mark = {True: "ok  ", False: "FAIL", None: "info"}[good]
+        if good is False:
+            ok = False
+        print(f"[{mark}] {label:10} {text}")
+        if fix and good is False:
+            print(f"{'':17}-> {fix}")
+
+    gpu, why = find_gpu()
+    line("device", gpu is not None,
+         f"{gpu['name']} {gpu['pci_id']} {gpu['pci']} ({gpu['driver']}, {gpu['render']})" if gpu else why)
+    if gpu:
+        mid = metric_id(gpu)
+        line("metric", True if mid else None,
+             f"{XMX_SET_NAME} registered as id {mid}: XVE_INST_EXECUTED_XMX_{{BF16,FP16,INT2,INT4,INT8}}"
+             if mid else f"{XMX_SET_NAME} not registered yet (the collector registers it when needed)")
+    para = read("/proc/sys/dev/xe/observation_paranoid", "?")
+    line("scope", None, "GPU XMX: whole GPU, all processes (not per game, not XeSS-specific)")
+
+    active = subprocess.run(["systemctl", "is-active", UNIT_NAME], capture_output=True, text=True).stdout.strip()
+    enabled = subprocess.run(["systemctl", "is-enabled", UNIT_NAME], capture_output=True, text=True).stdout.strip()
+    installed = os.path.exists(UNIT_PATH)
+    line("access", True if installed else (True if para == "0" else False),
+         f"collector service runs with CAP_PERFMON (observation_paranoid={para})" if installed else
+         f"no collector service; observation_paranoid={para}",
+         f"run '{NAME} install'")
+    line("collector", active == "active" if installed else False,
+         f"{UNIT_NAME}: {active} ({enabled})",
+         f"journalctl -u {UNIT_NAME} -n 30" if installed else f"run '{NAME} install'")
+
+    st = None
+    try:
+        with open(STATE_FILE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        pass
+    if st:
+        age = boottime() - st["boottime"]
+        fresh = boottime() <= st["expires"]
+        txt = f"{st['state']}" + (f" ({st['basis']})" if st.get("basis") else "")
+        txt += f", age {age:.1f}s" + ("" if fresh else " EXPIRED")
+        if st.get("detail"):
+            txt += f": {st['detail']}"
+        if st.get("reason"):
+            txt += f": {st['reason']}"
+        line("sample", fresh and (st["state"] != "unavailable" or st.get("paused")), txt,
+             "collector not publishing; check the service" if not fresh else st.get("reason"))
+        c = st.get("collector", {})
+        line("health", None, f"pid {c.get('pid')}, up {c.get('uptime_s')}s, stream_open={c.get('stream_open')}, "
+                             f"opens={c.get('opens')}, open_failures={c.get('open_failures')}, "
+                             f"read_errors={c.get('read_errors')}, suspends={c.get('suspends')}")
+    else:
+        line("sample", False, f"no state at {STATE_FILE}", "the collector is not running")
+
+    pid, cfg_path, presets_env = mangoapp_config()
+    target = presets_env or PRESETS
+    integ = os.path.exists(target) and BLOCK_BEGIN in (read(target, "") or "")
+    line("overlay", integ, f"{target}: " + ("[preset 4] row installed" if integ else "row not installed"),
+         f"run '{NAME} install'")
+    if presets_env:
+        line("overlay", None, f"mangoapp has MANGOHUD_PRESETSFILE={presets_env}")
+    if integ:
+        mv = mangohud_version()
+        line("mangohud", mv == MANGOHUD_REPLICA_VERSION,
+             f"installed {mv}; level 4 replica made for {MANGOHUD_REPLICA_VERSION}",
+             f"MangoHud changed (OS update?): check level 4 still matches, then '{NAME} install' "
+             f"after updating PRESET4_REPLICA")
+    if pid:
+        line("mangoapp", None, f"pid {pid}, config {cfg_path}, preset {current_preset(cfg_path) if cfg_path else '?'}")
+    else:
+        line("mangoapp", None, "not running (Desktop Mode?) - the row shows only in Gaming Mode")
+    line("mode", None, "always collecting (XMX_MONITOR_MODE=always, testing)" if always_mode()
+         else "collects only while overlay level 4 is shown")
+    print(f"\nrow now: {row_text()!r}")
+    return 0 if ok else 1
+
+
+# ================================================================== main
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "collect":
+        Collector(verbose="-v" in sys.argv).run()
+    elif cmd == "status":
+        return cmd_status(sys.argv[2:])
+    elif cmd == "install":
+        return cmd_install(sys.argv[2:])
+    elif cmd == "uninstall":
+        return cmd_uninstall(sys.argv[2:])
+    elif cmd == "row":
+        print(row_text())
+    elif cmd in ("-h", "--help", "help"):
+        print(__doc__)
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)
